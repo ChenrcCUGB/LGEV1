@@ -226,12 +226,6 @@ The supplementary ellipse/rectangle script creates a separate output directory b
 - The quality of the extracted main axis depends strongly on polygon quality, DEM coverage, and start/end point reliability.
 - The automatic start/end fallback is convenient, but manually prepared points are generally preferable when available.
 
-## Privacy and Publication Notes
-
-This public version removes machine-specific personal paths and uses configurable command-line arguments instead.
-
-公开版本已移除个人电脑上的绝对路径，并改为通过命令行参数配置输入输出目录，更适合在 GitHub 上共享与复现。
-
 ## Citation and Attribution
 
 If you use this workflow in academic work, please cite the related paper, thesis, or repository release associated with this method.
