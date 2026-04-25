@@ -1,6 +1,6 @@
-# Landslide Main Axis Extraction
+# Landslide Geometry Extraction
 
-中文：滑坡主轴线提取与几何参数批处理脚本
+中文：滑坡主轴线提取
 
 This repository contains Python scripts for extracting landslide main axes and related geometric parameters from polygon boundaries, DEM data, and optional manually prepared start/end points.
 
