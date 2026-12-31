@@ -13,16 +13,18 @@ If you use this workflow in academic work, please cite the related paper, thesis
 
 ## Files
 
-- lge_v1_batch.py
-  Main batch-processing script for extracting landslide main lines, longitudinal profiles, slope parameters, and source-width metrics.
-  主批处理脚本，用于提取滑坡主轴线、纵剖面、坡度参数和源区宽度等指标。
-
-- ellipse_mbr_batch.py
-  Supplementary script for generating equivalent ellipses, minimum bounding rectangles, and related comparison metrics.
-  补充脚本，用于生成等效椭圆、最小外接矩形及其对比参数。
-
-  This script now also supports command-line path arguments and no longer depends on personal absolute paths.
-  该辅助脚本现在也支持命令行路径参数，不再依赖个人电脑上的绝对路径。
+- `lge_v1_batch.py`
+  Main batch-processing script harmonized 1:1 with the revised GNHR manuscript: adaptive boundary simplification (`ε = max(L2/20, 0.01)`), automatic (`n = 100`) and manual endpoints, endpoint exclusion (`2ε = L2/10`), CDT, iterative branch pruning with `direct_endpoint_fallback`, concave-boundary containment guard (`midpoint_chain_guard`, `max_outside_m = 0.5`), two-segment slope break (`>= 2` pts/segment), upstream-50% source-area width, two-tier `LGE/MBR` quality flags (`< 0.80` / `0.80–0.90` / `>= 0.90`), and optional `--save-intermediates` export.
+- `ellipse_mbr_batch.py`
+  Supplementary script for generating equivalent ellipses (`2*sqrt(2*λ)`), minimum bounding rectangles, and related comparison metrics.
+- `config.yaml`
+  Full parameter specification matching the revised manuscript 1:1.
+- `environment.yml` & `requirements.txt`
+  Reproducible Conda and pip dependency specifications.
+- `FAILURE_MODES.md`
+  Documented failure modes, fallback variants, and two-tier `LGE/MBR` quality-control guidelines.
+- `data/`
+  Bundled runnable Wenchuan sample subset (`Daguangbao`, `Donghekou`, `Maanshi`: polygons, DEMs, and manual start/end points) for immediate verification.
 
 ## Method Overview
 
@@ -130,10 +132,16 @@ If these files are missing or cannot be read, the script will fall back to autom
 
 ## Usage
 
-### Run with default relative folders
+### Run with default bundled sample data (with intermediate outputs)
 
 ```bash
-python lge_v1_batch.py
+python lge_v1_batch.py --save-intermediates
+```
+
+### Run in pure automatic endpoint mode (no manual points)
+
+```bash
+python lge_v1_batch.py --point-dir "" --n-samples 100 --save-intermediates
 ```
 
 ### Run with explicit folders

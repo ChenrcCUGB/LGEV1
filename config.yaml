@@ -1,0 +1,24 @@
+# LGE Default Parameter Configuration (harmonized 1:1 with revised GNHR manuscript)
+boundary_preprocessing:
+  ellipse_axis_formula: "2 * sqrt(2 * eigenvalue)"
+  simplification_tolerance: "max(L2 / 20.0, 0.01)"
+  auto_endpoint_samples: 100
+  endpoint_exclusion_threshold: "2 * tolerance (= L2 / 10.0)"
+
+triangulation_and_pruning:
+  cdt_flags: "p"
+  simple_polygon_fallback: "direct_endpoint_fallback"
+  concave_boundary_guard: true
+  max_outside_excursion_m: 0.5
+
+profile_and_width:
+  profile_sample_interval_m: 50.0
+  min_points_per_slope_segment: 2
+  source_width_transects: 10
+  source_width_upstream_fraction: 0.5
+
+quality_control_flags:
+  # Two-tier LGE/MBR major-axis screening thresholds (validated on n=167 cases)
+  severe_anomaly_lt: 0.80        # LGE/MBR < 0.80: severe anomaly -> manual review required
+  marginal_review_lt: 0.90       # 0.80 <= LGE/MBR < 0.90: marginal review band
+  high_confidence_ge: 0.90       # LGE/MBR >= 0.90: high-confidence automated extraction

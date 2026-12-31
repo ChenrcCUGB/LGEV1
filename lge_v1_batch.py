@@ -75,11 +75,17 @@ def parse_args():
     parser.add_argument("--dem-dir", default=dem_folder_path,
                         help="Directory containing DEM rasters / DEM 栅格文件夹")
     parser.add_argument("--point-dir", default=kmz_folder_path,
-                        help="Directory containing start/end point shapefiles / 起终点 shp 文件夹")
+                        help="Optional directory containing start/end point shapefiles / 可选起终点 shp 文件夹")
     parser.add_argument("--landsat-dir", default="",
                         help="Optional optical imagery directory / 可选光学影像文件夹")
     parser.add_argument("--output-dir", default=output_folder,
                         help="Directory for all outputs / 输出结果文件夹")
+    parser.add_argument("--n-samples", type=int, default=100,
+                        help="Number of equally spaced boundary samples for automatic endpoints (default: 100)")
+    parser.add_argument("--max-outside-m", type=float, default=0.5,
+                        help="Max allowed outside excursion (m) for concave-boundary guard (default: 0.5)")
+    parser.add_argument("--save-intermediates", action="store_true",
+                        help="Save simplified boundary, initial CDT, and pruned core triangles to output/intermediates/")
     return parser.parse_args()
 
 
@@ -194,10 +200,9 @@ def find_and_reproject_dem_auto3(shp_file_path, target_crs):
         return temp_dem_path
 
 # 根据最高点和最低点查找start_point和end_point，返回 start_point,end_point,max_elevation,min_elevation
-def find_start_and_end_points_auto3(shp_file_path, temp_dem_path, target_crs):
+def find_start_and_end_points_auto3(shp_file_path, temp_dem_path, target_crs, num_points=100):
     """Estimate head and toe points from boundary elevations / 基于边界高程估算起止点。"""
     origin_shp = gpd.read_file(shp_file_path).to_crs(target_crs)
-    num_points = 100
     polygon = origin_shp.geometry.iloc[0]
     boundary_line = polygon.boundary
     length = boundary_line.length
@@ -274,30 +279,36 @@ def calculate_simple_shape_auto3(shp_file_path, target_crs, start_point, end_poi
         # 计算等效椭圆
         origin_shp = gpd.read_file(shp_file_path).to_crs(target_crs)
         centroid, long_axis, short_axis, rotation = calculate_ellipse_parameters(shp_file_path, target_crs)
-        # 计算简化图形
-        tolerance = short_axis / 20
+        # 计算简化图形 (adaptive tolerance = max(L2/20, 0.01), exclusion buffer = 2*tolerance = L2/10)
+        tolerance = max(short_axis / 20.0, 0.01)
         shp_simplified = origin_shp.simplify(tolerance, preserve_topology=True).geometry.iloc[0]
-        boundary_line = shp_simplified.boundary
-        raw_vertices = list(boundary_line.coords)
-        # 修复Bug3：兼容2D和3D坐标，不再强制解包三个值
+        if shp_simplified.geom_type == "MultiPolygon":
+            shp_simplified = max(shp_simplified.geoms, key=lambda p: p.area)
+        boundary_line = shp_simplified.exterior
+        raw_vertices = list(boundary_line.coords)[:-1]
         vertices = [(coord[0], coord[1]) for coord in raw_vertices]
-        # 删除重复的点
-        vertices = list(set(vertices))
+        vertices = list(dict.fromkeys(vertices))
 
-        distance_threshold = short_axis / 10  # 删除点的容差
-        # 合并start_point, end_point 和vertices
+        distance_threshold = max(tolerance * 2.0, 1e-6)  # 2*epsilon (= L2/10)
         points_list = [(start_point, "start_point"), (end_point, "end_point")] + [(Point(vertex), None) for vertex in vertices]
         points_list_filtered = []
 
-        # 删除靠近start_point和end_point的点
         for point, label in points_list:
             if label or (point.distance(start_point) > distance_threshold and point.distance(end_point) > distance_threshold):
                 points_list_filtered.append((point, label))
-        points_list_filtered.sort(key=lambda x: boundary_line.project(x[0]))  # 按照在boundary_line上的投影位置进行排序
-        #simplified_coords = [(point.x, point.y) for point, label in points_list_filtered]
-        #simplified_line = LineString(simplified_coords) #得到了简化图形
+        points_list_filtered.sort(key=lambda x: boundary_line.project(x[0]))
+
+        # Fallback if aggressive simplification leaves fewer than 3 vertices
+        if len(points_list_filtered) < 3:
+            orig_ring = origin_shp.geometry.iloc[0].exterior
+            orig_verts = list(dict.fromkeys((c[0], c[1]) for c in list(orig_ring.coords)[:-1]))
+            pts = [(start_point, "start_point"), (end_point, "end_point")] + [(Point(v), None) for v in orig_verts]
+            points_list_filtered = [
+                (p, lbl) for p, lbl in pts
+                if lbl or (p.distance(start_point) > 1e-6 and p.distance(end_point) > 1e-6)
+            ]
+            points_list_filtered.sort(key=lambda x: orig_ring.project(x[0]))
         simpleshape_points = points_list_filtered
-        #print(simpleshape_points)
         return simpleshape_points
     except Exception as e:
         print(f"创建简化图形时发生异常: {e}")
@@ -411,20 +422,26 @@ def remove_branch_triangles_auto3(delaunay_triangles, start_point, end_point):
         print(f"移除分支三角形发生异常:{e}")
         return None
 
-def CreatMainLine_auto3(Main_delaunay_triangles, start_point, end_point):
-    """Create the main skeleton line from cleaned triangles / 由主三角骨架生成主轴线。"""
+def CreatMainLine_auto3(Main_delaunay_triangles, start_point, end_point, boundary_polygon=None, max_outside_m=0.5):
+    """Create the main skeleton line from cleaned triangles with pruning fallback
+    and concave-boundary containment guard (R2-1).
+
+    Returns:
+        (LineString, variant_str) where variant_str is one of:
+        'standard_skeleton', 'midpoint_chain_guard', or 'direct_endpoint_fallback'.
+    """
+    start_2d_point = Point(start_point.x, start_point.y)
+    end_2d_point = Point(end_point.x, end_point.y)
+
+    # R2-1 Safeguard 1: direct-endpoint fallback when iterative pruning empties triangles
+    if Main_delaunay_triangles is None or len(Main_delaunay_triangles) == 0:
+        return LineString([start_2d_point, end_2d_point]), "direct_endpoint_fallback"
+
     try:
-        # 创建主骨架线
-        # 将起点终点转换为 Shapely Point 对象
-        start_2d_point = Point(start_point.x, start_point.y)
-        end_2d_point = Point(end_point.x, end_point.y)
-        triangles_gdf_cleaned = Main_delaunay_triangles.reset_index(drop=True) # 重置索引
-        
-        # 给主骨架三角形重新编号
+        triangles_gdf_cleaned = Main_delaunay_triangles.reset_index(drop=True)
         triangles_gdf_cleaned['label'] = -1
         start_triangle_idx = None
 
-        # 找到起点所在的三角形
         for idx, triangle in triangles_gdf_cleaned.iterrows():
             for coord in triangle.geometry.exterior.coords:
                 vertex = Point(coord[:2])
@@ -435,15 +452,12 @@ def CreatMainLine_auto3(Main_delaunay_triangles, start_point, end_point):
                 break
 
         if start_triangle_idx is None:
-            print("Error: Start point is not a vertex of any triangle.")
-            return None
-            
-        # 对所有三角形的label进行编号
+            return LineString([start_2d_point, end_2d_point]), "direct_endpoint_fallback"
+
         queue = [start_triangle_idx]
         label = 1
         triangles_gdf_cleaned.at[start_triangle_idx, 'label'] = label
-        #print(f"Start triangle index: {start_triangle_idx}")
-        while queue:  
+        while queue:
             current_idx = queue.pop(0)
             current_triangle = triangles_gdf_cleaned.loc[current_idx].geometry
             for idx, triangle in triangles_gdf_cleaned.iterrows():
@@ -452,38 +466,49 @@ def CreatMainLine_auto3(Main_delaunay_triangles, start_point, end_point):
                     if isinstance(intersection, LineString) and intersection.length > 0:
                         label += 1
                         triangles_gdf_cleaned.at[idx, 'label'] = label
-                        queue.append(idx)    
-        ## 完成主骨架线三角形编号
+                        queue.append(idx)
 
-        Main_triangles = triangles_gdf_cleaned.sort_values(by='label').reset_index(drop=True) # 按照 label 排序
+        Main_triangles = triangles_gdf_cleaned[triangles_gdf_cleaned['label'] > 0].sort_values(by='label').reset_index(drop=True)
+        if Main_triangles.empty:
+            return LineString([start_2d_point, end_2d_point]), "direct_endpoint_fallback"
+
         shared_edges = []
         tolerance = 1e-7
-
         for i in range(len(Main_triangles) - 1):
             current_triangle = Main_triangles.iloc[i].geometry
             next_triangle = Main_triangles.iloc[i + 1].geometry
-            intersection = current_triangle.intersection(next_triangle) # 提取相邻编号三角形的共边
+            intersection = current_triangle.intersection(next_triangle)
             if isinstance(intersection, LineString) and intersection.length > 0:
                 shared_edges.append(intersection)
 
-        midpoints = [edge.interpolate(0.5, normalized=True) for edge in shared_edges] # 找到共边的中点
-        buffered_triangles = [tri.geometry.buffer(tolerance) for tri in Main_triangles.itertuples()] # 对所有三角形进行缓冲区处理
-        midlines = [] # 存储中线
-        for i in range(1, len(Main_triangles) - 1):  # 从第二个到倒数第二个三角形
+        midpoints = [edge.interpolate(0.5, normalized=True) for edge in shared_edges]
+        buffered_triangles = [tri.geometry.buffer(tolerance) for tri in Main_triangles.itertuples()]
+        midlines = []
+        for i in range(1, len(Main_triangles) - 1):
             triangle_buff = buffered_triangles[i]
             points_in_triangle = [pt for pt in midpoints if triangle_buff.contains(pt)]
             if len(points_in_triangle) == 2:
-                midline = LineString(points_in_triangle)
-                midlines.append(midline) # 构建中位线
+                midlines.append(LineString(points_in_triangle))
 
-        midpoints_of_midlines = [line.interpolate(0.5, normalized=True) for line in midlines] # 找到中位线的中点
+        midpoints_of_midlines = [line.interpolate(0.5, normalized=True) for line in midlines]
         path_points = [start_2d_point] + midpoints_of_midlines + [end_2d_point]
         Main_line = LineString(path_points)
-        return Main_line
+        variant = "standard_skeleton"
+
+        # R2-1 Safeguard 2: concave-boundary containment guard
+        if boundary_polygon is not None and not boundary_polygon.is_empty and len(midpoints) > 0:
+            outside_part = Main_line.difference(boundary_polygon.buffer(1e-6))
+            if not outside_part.is_empty and outside_part.length > max_outside_m:
+                fallback_line = LineString([start_2d_point] + midpoints + [end_2d_point])
+                fb_outside = fallback_line.difference(boundary_polygon.buffer(1e-6))
+                if fb_outside.is_empty or fb_outside.length < outside_part.length:
+                    Main_line = fallback_line
+                    variant = "midpoint_chain_guard"
+
+        return Main_line, variant
     except Exception as e:
-        # 修复Bug1：补充 f-string 前缀，确保异常信息能正确打印
-        print(f"构建中位线出错：{e}")
-        return None
+        print(f"构建中位线出错，启用起终点保底回退：{e}")
+        return LineString([start_2d_point, end_2d_point]), "direct_endpoint_fallback"
 
 def get_profile_auto3(Main_line, temp_dem_path):
     """Sample DEM elevations along the main line / 沿主轴线提取地形剖面。"""
@@ -517,13 +542,24 @@ def calculate_slope_auto3(Main_line, temp_dem_path, max_elevation, min_elevation
     """
     # 定义一个查找剖面线转折点的函数
     def find_turning_point(x_data, y_data):
-        # 通过分段拟合找到坡度转折点
-        min_error = float('inf')
-        optimal_index = 0
-        optimal_slope_1 = 0
-        optimal_slope_2 = 0
+        valid = np.isfinite(x_data) & np.isfinite(y_data)
+        x_data = x_data[valid]
+        y_data = y_data[valid]
+        if len(y_data) < 5:
+            if len(y_data) >= 2:
+                s, _, _, _, _ = linregress(x_data, y_data)
+                ang = math.degrees(math.atan(s))
+                mid = len(y_data) // 2
+                return s, ang, s, ang, x_data[mid], y_data[mid], y_data[0] - y_data[mid], x_data[mid] - x_data[0]
+            return 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
 
-        for i in range(1, len(y_data) - 1):
+        min_error = float('inf')
+        optimal_index = 2
+        optimal_slope_1 = 0.0
+        optimal_slope_2 = 0.0
+
+        # Require >= 2 points per segment (i in [2, len-2))
+        for i in range(2, len(y_data) - 2):
             x1 = x_data[:i] - x_data[i]
             y1 = y_data[:i] - y_data[i]
             x2 = x_data[i:] - x_data[i]
@@ -532,9 +568,9 @@ def calculate_slope_auto3(Main_line, temp_dem_path, max_elevation, min_elevation
             slope1, intercept1, _, _, _ = linregress(x1, y1)
             slope2, intercept2, _, _, _ = linregress(x2, y2)
 
-            error1 = np.sum((slope1 * x1 + intercept1 - y1) ** 2)
-            error2 = np.sum((slope2 * x2 + intercept2 - y2) ** 2)
-            total_error = np.log(error1 + error2)
+            error1 = float(np.sum((slope1 * x1 + intercept1 - y1) ** 2))
+            error2 = float(np.sum((slope2 * x2 + intercept2 - y2) ** 2))
+            total_error = error1 + error2
 
             if total_error < min_error:
                 min_error = total_error
@@ -544,12 +580,10 @@ def calculate_slope_auto3(Main_line, temp_dem_path, max_elevation, min_elevation
 
         turnPointX = x_data[optimal_index]
         turnPointY = y_data[optimal_index]
-
-        angle1 = math.atan(optimal_slope_1) * (180 / math.pi)
-        angle2 = math.atan(optimal_slope_2) * (180 / math.pi)
+        angle1 = math.degrees(math.atan(optimal_slope_1))
+        angle2 = math.degrees(math.atan(optimal_slope_2))
         steepheight = y_data[0] - turnPointY
         steeprunout = turnPointX - x_data[0]
-
         return optimal_slope_1, angle1, optimal_slope_2, angle2, turnPointX, turnPointY, steepheight, steeprunout
 
     profile_data = get_profile_auto3(Main_line, temp_dem_path)
@@ -652,27 +686,37 @@ def get_source_width_auto3(Main_line, turnPointX, shp_file_path, CharTable, targ
             width_line = LineString([pt1, pt2])
             width_lines.append(width_line)
 
-    # 修复Problem5：移除多余的 global 声明，直接使用局部变量
     if len(width_lines) > 0:
-        half_index = len(width_lines) // 2
+        half_index = max(1, len(width_lines) // 2)
         first_half_lines = width_lines[:half_index]
-        if first_half_lines:
-            max_width_line = max(first_half_lines, key=lambda x: x.length)
-            Max_Source_width = max_width_line.length
-            index_of_max = first_half_lines.index(max_width_line)
-            distance_from_start = (turnPointX / num_lines) * index_of_max
-        else:
-            max_width_line = None
-            Max_Source_width = 0
-            distance_from_start = 0
+        max_width_line = max(first_half_lines, key=lambda x: x.length)
+        Max_Source_width = max_width_line.length
     else:
         max_width_line = None
-        Max_Source_width = 0
-        distance_from_start = 0
+        Max_Source_width = 0.0
+
+    # Two-tier LGE/MBR major-axis quality control (validated on n = 167 cases)
+    poly = origin_shp.geometry.iloc[0]
+    mbr_coords = list(poly.minimum_rotated_rectangle.exterior.coords)[:4]
+    mbr_major = max(
+        float(np.hypot(mbr_coords[(i + 1) % 4][0] - mbr_coords[i][0], mbr_coords[(i + 1) % 4][1] - mbr_coords[i][1]))
+        for i in range(4)
+    )
+    lge_mbr_ratio = float(Main_line.length / mbr_major) if mbr_major > 0 else float("nan")
+    if lge_mbr_ratio < 0.80:
+        qa_flag = "severe_anomaly"
+    elif lge_mbr_ratio < 0.90:
+        qa_flag = "marginal_review"
+    else:
+        qa_flag = "high_confidence"
+
     shp_file = os.path.splitext(os.path.basename(shp_file_path))[0]
-    new_row = pd.DataFrame({"Name": ["Source Width (m)"], shp_file: [Max_Source_width]})
-    geometryPara = pd.concat([CharTable, new_row], ignore_index=True)
-    print("计算源区宽度成功")
+    extra_rows = pd.DataFrame({
+        "Name": ["Source Width (m)", "MBR Major Axis (m)", "LGE/MBR Ratio", "Quality Flag"],
+        shp_file: [Max_Source_width, mbr_major, round(lge_mbr_ratio, 4), qa_flag],
+    })
+    geometryPara = pd.concat([CharTable, extra_rows], ignore_index=True)
+    print("计算源区宽度与质控标签成功")
     return geometryPara, max_width_line
 
 # 已经得到了表格数据，接下来是保存文件模块
@@ -707,11 +751,12 @@ def Savefiles_auto3(geometryPara, shp_file_path, Main_line, max_width_line, temp
     print(f"{shp_file}保存主轴线shp文件成功")
     
     # 保存源区宽度shp文件
-    sourcewidth_filename = shp_file.replace('.shp', '_sourcewidth.shp')
-    sourcewidth_file_path = os.path.join(output_folder, "shp_data", sourcewidth_filename)
-    sourcewidth_gdf = gpd.GeoDataFrame(geometry=[max_width_line], crs=target_crs)
-    sourcewidth_gdf.to_file(sourcewidth_file_path)
-    print(f"{shp_file}保存源区宽度shp文件成功")
+    if max_width_line is not None:
+        sourcewidth_filename = shp_file.replace('.shp', '_sourcewidth.shp')
+        sourcewidth_file_path = os.path.join(output_folder, "shp_data", sourcewidth_filename)
+        sourcewidth_gdf = gpd.GeoDataFrame(geometry=[max_width_line], crs=target_crs)
+        sourcewidth_gdf.to_file(sourcewidth_file_path)
+        print(f"{shp_file}保存源区宽度shp文件成功")
 
     # 保存参数表格
     ParaTable_file_path = os.path.join(output_folder, "ParametersTable", "ParametersTable.csv")
@@ -890,9 +935,10 @@ def main():
     validate_required_directories({
         "polygon shapefiles": shp_folder_path,
         "DEM rasters": dem_folder_path,
-        "start/end points": kmz_folder_path,
     })
     ensure_directory(output_folder)
+    if args.save_intermediates:
+        ensure_directory(os.path.join(output_folder, "intermediates"))
 
     shp_files = get_shpfiles(shp_folder_path)
     print(shp_files)
@@ -904,35 +950,52 @@ def main():
         case_start_time = time.time()
         try:
             shp_file_path = os.path.join(shp_folder_path, shp_file)
-            # Determine a projected working CRS for metric calculations.
-            # 为保证长度与面积计算可靠，先为每个案例确定投影坐标系。
             target_crs = get_utm_zone(shp_file_path)
             temp_dem_path = find_and_reproject_dem_auto3(shp_file_path, target_crs)
 
             print("开始查找起点终点")
-            start_point, end_point, max_elevation, min_elevation = find_start_and_end_points_shp_auto3(
-                shp_file, temp_dem_path, target_crs
-            )
+            start_point = end_point = max_elevation = min_elevation = None
+            if kmz_folder_path and os.path.isdir(kmz_folder_path):
+                start_point, end_point, max_elevation, min_elevation = find_start_and_end_points_shp_auto3(
+                    shp_file, temp_dem_path, target_crs
+                )
 
-            # If no manual points are available, fall back to the DEM-based estimate.
-            # 如果未提供人工标注起终点，则退回到基于边界高程的自动识别。
             if start_point is None or end_point is None:
-                print(f"{shp_file} 未找到有效起终点文件，转为自动识别")
+                print(f"{shp_file} 未找到有效起终点文件，转为自动识别 (n={args.n_samples})")
                 start_point, end_point, max_elevation, min_elevation = find_start_and_end_points_auto3(
-                    shp_file_path, temp_dem_path, target_crs
+                    shp_file_path, temp_dem_path, target_crs, num_points=args.n_samples
                 )
 
             simpleshape_points = calculate_simple_shape_auto3(shp_file_path, target_crs, start_point, end_point)
             print("简化图形绘制成功")
-            print(simpleshape_points)
 
             delaunay_triangles = CreatDT_auto3(simpleshape_points, target_crs)
             print("德劳内三角剖分成功")
 
             Main_delaunay_triangles = remove_branch_triangles_auto3(delaunay_triangles, start_point, end_point)
             print("移除分支三角形成功")
-            Main_line = CreatMainLine_auto3(Main_delaunay_triangles, start_point, end_point)
-            print("创建主轴线成功")
+
+            boundary_poly = gpd.read_file(shp_file_path).to_crs(target_crs).geometry.iloc[0]
+            Main_line, variant = CreatMainLine_auto3(
+                Main_delaunay_triangles,
+                start_point,
+                end_point,
+                boundary_polygon=boundary_poly,
+                max_outside_m=args.max_outside_m,
+            )
+            print(f"创建主轴线成功 (variant={variant})")
+
+            if args.save_intermediates:
+                base = os.path.splitext(shp_file)[0]
+                inter_dir = os.path.join(output_folder, "intermediates")
+                gpd.GeoDataFrame(geometry=[Polygon([(p.x, p.y) for p, _ in simpleshape_points])], crs=target_crs).to_file(
+                    os.path.join(inter_dir, f"{base}_simplified.shp")
+                )
+                if delaunay_triangles is not None and not delaunay_triangles.empty:
+                    delaunay_triangles.to_file(os.path.join(inter_dir, f"{base}_cdt.shp"))
+                if Main_delaunay_triangles is not None and not Main_delaunay_triangles.empty:
+                    Main_delaunay_triangles.to_file(os.path.join(inter_dir, f"{base}_pruned_core.shp"))
+
             profile_data = get_profile_auto3(Main_line, temp_dem_path)
             print("读取剖面数据成功")
             CharTable, turnPointX, turnPointY, Slope01, Slope02 = calculate_slope_auto3(
@@ -940,6 +1003,8 @@ def main():
             print("计算坡度成功")
             geometryPara, max_width_line = get_source_width_auto3(
                 Main_line, turnPointX, shp_file_path, CharTable, target_crs)
+            var_row = pd.DataFrame({"Name": ["Reconstruction Variant"], os.path.splitext(shp_file)[0]: [variant]})
+            geometryPara = pd.concat([geometryPara, var_row], ignore_index=True)
             Savefiles_auto3(geometryPara, shp_file_path, Main_line, max_width_line, temp_dem_path,
                             turnPointX, turnPointY, Slope01, Slope02, target_crs)
             successful_count += 1
